@@ -1,0 +1,13 @@
+# Enterprise Linux 8 build root: CentOS Stream 8. Stream 8 is end-of-life, so its repos
+# live on vault.centos.org.
+FROM quay.io/centos/centos:stream8
+RUN sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+           -e 's|^#\?baseurl=http://mirror.centos.org|baseurl=https://vault.centos.org|' \
+           /etc/yum.repos.d/CentOS-*.repo \
+ && dnf -y install dnf-plugins-core rpm-build git patch make gcc \
+      perl-interpreter zlib-devel lksctp-tools-devel /usr/bin/rename /usr/bin/pod2man \
+      /usr/sbin/sysctl 'perl(Test::Harness)' 'perl(Test::More)' 'perl(Math::BigInt)' \
+      'perl(Module::Load::Conditional)' 'perl(File::Temp)' 'perl(Time::HiRes)' \
+      'perl(FindBin)' 'perl(lib)' 'perl(File::Compare)' 'perl(File::Copy)' \
+      /usr/bin/cmp krb5-devel diffutils \
+ && dnf clean all

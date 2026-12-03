@@ -1,0 +1,22 @@
+# build products
+build/
+out/
+# local development scratch (prepared source trees, downloaded SRPMs)
+work/
+srpm/
+upstream/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
+
+# Local agent tooling (not part of the project)
+AGENTS.md
+CLAUDE.md
+.claude/
+.codex/
+.cursor/
+.agents/

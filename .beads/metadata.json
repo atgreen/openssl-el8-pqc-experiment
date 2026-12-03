@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "openssl_1_1_1_green_pqc_fork",
+  "project_id": "ed75390a-22a8-451b-b98b-d3b3b79b1757"
+}

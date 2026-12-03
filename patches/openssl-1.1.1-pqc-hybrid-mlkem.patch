@@ -1,0 +1,1868 @@
+diff --git a/apps/s_cb.c b/apps/s_cb.c
+index dee1b2e..86caa73 100644
+--- a/apps/s_cb.c
++++ b/apps/s_cb.c
+@@ -340,6 +340,26 @@ int ssl_print_point_formats(BIO *out, SSL *s)
+     return 1;
+ }
+ 
++/* Name of the group with NID |nid|, or NULL if unknown */
++static const char *get_group_name(int nid)
++{
++    const char *gname;
++
++    switch (nid) {
++    case TLSEXT_nid_X25519MLKEM768:
++        return "X25519MLKEM768";
++    case TLSEXT_nid_SecP256r1MLKEM768:
++        return "SecP256r1MLKEM768";
++    }
++    if (nid & TLSEXT_nid_unknown)
++        return NULL;
++    /* Use NIST name for curve if it exists */
++    gname = EC_curve_nid2nist(nid);
++    if (gname == NULL)
++        gname = OBJ_nid2sn(nid);
++    return gname;
++}
++
+ int ssl_print_groups(BIO *out, SSL *s, int noshared)
+ {
+     int i, ngroups, *groups, nid;
+@@ -356,17 +376,12 @@ int ssl_print_groups(BIO *out, SSL *s, int noshared)
+         if (i)
+             BIO_puts(out, ":");
+         nid = groups[i];
++        gname = get_group_name(nid);
+         /* If unrecognised print out hex version */
+-        if (nid & TLSEXT_nid_unknown) {
++        if (gname == NULL)
+             BIO_printf(out, "0x%04X", nid & 0xFFFF);
+-        } else {
+-            /* TODO(TLS1.3): Get group name here */
+-            /* Use NIST name for curve if it exists */
+-            gname = EC_curve_nid2nist(nid);
+-            if (gname == NULL)
+-                gname = OBJ_nid2sn(nid);
++        else
+             BIO_printf(out, "%s", gname);
+-        }
+     }
+     OPENSSL_free(groups);
+     if (noshared) {
+@@ -379,11 +394,11 @@ int ssl_print_groups(BIO *out, SSL *s, int noshared)
+         if (i)
+             BIO_puts(out, ":");
+         nid = SSL_get_shared_group(s, i);
+-        /* TODO(TLS1.3): Convert for DH groups */
+-        gname = EC_curve_nid2nist(nid);
++        gname = get_group_name(nid);
+         if (gname == NULL)
+-            gname = OBJ_nid2sn(nid);
+-        BIO_printf(out, "%s", gname);
++            BIO_printf(out, "0x%04X", nid & 0xFFFF);
++        else
++            BIO_printf(out, "%s", gname);
+     }
+     if (ngroups == 0)
+         BIO_puts(out, "NONE");
+@@ -395,6 +410,18 @@ int ssl_print_groups(BIO *out, SSL *s, int noshared)
+ int ssl_print_tmp_key(BIO *out, SSL *s)
+ {
+     EVP_PKEY *key;
++#ifndef OPENSSL_NO_EC
++    int nid = SSL_get_negotiated_group(s);
++
++    if (nid != 0) {
++        const char *gname = get_group_name(nid);
++
++        if (gname != NULL)
++            BIO_printf(out, "Negotiated TLS1.3 group: %s\n", gname);
++        else
++            BIO_printf(out, "Negotiated TLS1.3 group: 0x%04X\n", nid & 0xFFFF);
++    }
++#endif
+ 
+     if (!SSL_get_peer_tmp_key(s, &key))
+         return 1;
+@@ -1395,11 +1422,12 @@ static int security_callback_debug(const SSL *s, const SSL_CTX *ctx,
+ #ifndef OPENSSL_NO_EC
+     case SSL_SECOP_OTHER_CURVE:
+         {
+-            const char *cname;
+-            cname = EC_curve_nid2nist(nid);
++            const char *cname = get_group_name(nid);
++
+             if (cname == NULL)
+-                cname = OBJ_nid2sn(nid);
+-            BIO_puts(sdb->out, cname);
++                BIO_printf(sdb->out, "0x%04X", nid & 0xFFFF);
++            else
++                BIO_puts(sdb->out, cname);
+         }
+         break;
+ #endif
+diff --git a/doc/man3/SSL_CTX_set1_curves.pod b/doc/man3/SSL_CTX_set1_curves.pod
+index 6c3d4fc..94b589a 100644
+--- a/doc/man3/SSL_CTX_set1_curves.pod
++++ b/doc/man3/SSL_CTX_set1_curves.pod
+@@ -4,6 +4,7 @@
+ 
+ SSL_CTX_set1_groups, SSL_CTX_set1_groups_list, SSL_set1_groups,
+ SSL_set1_groups_list, SSL_get1_groups, SSL_get_shared_group,
++SSL_get_negotiated_group,
+ SSL_CTX_set1_curves, SSL_CTX_set1_curves_list, SSL_set1_curves,
+ SSL_set1_curves_list, SSL_get1_curves, SSL_get_shared_curve
+ - EC supported curve functions
+@@ -20,6 +21,7 @@ SSL_set1_curves_list, SSL_get1_curves, SSL_get_shared_curve
+ 
+  int SSL_get1_groups(SSL *ssl, int *groups);
+  int SSL_get_shared_group(SSL *s, int n);
++ int SSL_get_negotiated_group(SSL *s);
+ 
+  int SSL_CTX_set1_curves(SSL_CTX *ctx, int *clist, int clistlen);
+  int SSL_CTX_set1_curves_list(SSL_CTX *ctx, char *list);
+@@ -45,6 +47,18 @@ SSL_CTX_set1_groups_list() sets the supported groups for B<ctx> to
+ string B<list>. The string is a colon separated list of group NIDs or
+ names, for example "P-521:P-384:P-256".
+ 
++The TLSv1.3 hybrid post-quantum groups "X25519MLKEM768" and
++"SecP256r1MLKEM768" (draft-ietf-tls-ecdhe-mlkem) may be named in the list,
++in any letter case. They have no object NID; in the NID based functions they
++are B<TLSEXT_nid_X25519MLKEM768> and B<TLSEXT_nid_SecP256r1MLKEM768>.
++They are only used with TLSv1.3, and are not available in FIPS mode.
++
++The default list is "X25519MLKEM768:SecP256r1MLKEM768:X25519:P-256:X448:
++P-521:P-384". When the first usable group in its list is a hybrid group, a
++client sends a key share for it and also for the first usable classical
++group, so that servers without hybrid support do not need a
++HelloRetryRequest.
++
+ SSL_set1_groups() and SSL_set1_groups_list() are similar except they set
+ supported groups for the SSL structure B<ssl>.
+ 
+@@ -63,6 +77,11 @@ most applications will only be interested in the first shared group
+ so B<n> is normally set to zero. If the value B<n> is out of range,
+ NID_undef is returned.
+ 
++SSL_get_negotiated_group() returns the NID of the group used for the
++TLSv1.3 key exchange on B<ssl>, on either the client or the server side.
++For a group without an object NID the value is B<TLSEXT_nid_unknown> combined
++with the group's TLS identifier, as for the hybrid groups above.
++
+ All these functions are implemented as macros.
+ 
+ The curve functions are synonyms for the equivalently named group functions and
+@@ -91,6 +110,9 @@ is -1.
+ When called on a client B<ssl>, SSL_get_shared_group() has no meaning and
+ returns -1.
+ 
++SSL_get_negotiated_group() returns 0 if no TLSv1.3 key exchange took place,
++which includes all connections using TLSv1.2 and below.
++
+ =head1 SEE ALSO
+ 
+ L<SSL_CTX_add_extra_chain_cert(3)>
+@@ -100,6 +122,10 @@ L<SSL_CTX_add_extra_chain_cert(3)>
+ The curve functions were added in OpenSSL 1.0.2. The equivalent group
+ functions were added in OpenSSL 1.1.1.
+ 
++The hybrid ML-KEM groups and SSL_get_negotiated_group() were backported to
++this OpenSSL 1.1.1 build; SSL_get_negotiated_group() matches the function of
++the same name in OpenSSL 3.0 for TLSv1.3 connections.
++
+ =head1 COPYRIGHT
+ 
+ Copyright 2013-2018 The OpenSSL Project Authors. All Rights Reserved.
+diff --git a/include/openssl/ssl.h b/include/openssl/ssl.h
+index aab595e..4fea56a 100644
+--- a/include/openssl/ssl.h
++++ b/include/openssl/ssl.h
+@@ -1310,6 +1310,7 @@ DECLARE_PEM_rw(SSL_SESSION, SSL_SESSION)
+ # define SSL_CTRL_GET_MAX_PROTO_VERSION          131
+ # define SSL_CTRL_GET_SIGNATURE_NID              132
+ # define SSL_CTRL_GET_TMP_KEY                    133
++# define SSL_CTRL_GET_NEGOTIATED_GROUP           134
+ # define SSL_CERT_SET_FIRST                      1
+ # define SSL_CERT_SET_NEXT                       2
+ # define SSL_CERT_SET_SERVER                     3
+@@ -1407,6 +1408,8 @@ DECLARE_PEM_rw(SSL_SESSION, SSL_SESSION)
+         SSL_ctrl(s,SSL_CTRL_SET_GROUPS_LIST,0,(char *)(str))
+ # define SSL_get_shared_group(s, n) \
+         SSL_ctrl(s,SSL_CTRL_GET_SHARED_GROUP,n,NULL)
++# define SSL_get_negotiated_group(s) \
++        SSL_ctrl(s,SSL_CTRL_GET_NEGOTIATED_GROUP,0,NULL)
+ # define SSL_CTX_set1_sigalgs(ctx, slist, slistlen) \
+         SSL_CTX_ctrl(ctx,SSL_CTRL_SET_SIGALGS,slistlen,(int *)(slist))
+ # define SSL_CTX_set1_sigalgs_list(ctx, s) \
+diff --git a/include/openssl/tls1.h b/include/openssl/tls1.h
+index 76d9fda..2f39a36 100644
+--- a/include/openssl/tls1.h
++++ b/include/openssl/tls1.h
+@@ -200,6 +200,20 @@ extern "C" {
+ # define TLSEXT_curve_P_256                              23
+ # define TLSEXT_curve_P_384                              24
+ 
++/* Hybrid post-quantum groups (draft-ietf-tls-ecdhe-mlkem), TLS 1.3 only */
++# define TLSEXT_curve_SecP256r1MLKEM768                  0x11EB
++# define TLSEXT_curve_X25519MLKEM768                     0x11EC
++
++/*
++ * These groups have no OBJ_ NID. Where the API deals in NIDs (for instance
++ * SSL_CTX_set1_groups() and SSL_get_shared_group()) they use the same
++ * TLSEXT_nid_unknown encoding that is reported for unrecognised groups.
++ */
++# define TLSEXT_nid_SecP256r1MLKEM768 \
++    (TLSEXT_nid_unknown | TLSEXT_curve_SecP256r1MLKEM768)
++# define TLSEXT_nid_X25519MLKEM768 \
++    (TLSEXT_nid_unknown | TLSEXT_curve_X25519MLKEM768)
++
+ /* OpenSSL value to disable maximum fragment length extension */
+ # define TLSEXT_max_fragment_length_DISABLED    0
+ /* Allowed values for max fragment length extension */
+diff --git a/ssl/build.info b/ssl/build.info
+index bb2f1de..b4b62b2 100644
+--- a/ssl/build.info
++++ b/ssl/build.info
+@@ -1,5 +1,7 @@
+ LIBS=../libssl
++INCLUDE[mlkem768.o]=mlkem-native
+ SOURCE[../libssl]=\
++        tls13_hybrid.c mlkem768.c \
+         pqueue.c packet.c \
+         statem/statem_srvr.c statem/statem_clnt.c  s3_lib.c  s3_enc.c record/rec_layer_s3.c \
+         statem/statem_lib.c statem/extensions.c statem/extensions_srvr.c \
+diff --git a/ssl/mlkem768.c b/ssl/mlkem768.c
+new file mode 100644
+index 0000000..ab74179
+--- /dev/null
++++ b/ssl/mlkem768.c
+@@ -0,0 +1,81 @@
++/*
++ * Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
++ *
++ * Licensed under the OpenSSL license (the "License").  You may not use
++ * this file except in compliance with the License.  You can obtain a copy
++ * in the file LICENSE in the source distribution or at
++ * https://www.openssl.org/source/license.html
++ */
++
++/*
++ * ML-KEM-768 (FIPS 203) for the TLS 1.3 hybrid groups.
++ *
++ * The implementation is the vendored mlkem-native library (see
++ * ssl/mlkem-native/LICENSE), compiled here as a single translation unit with
++ * every symbol static, so that nothing new becomes visible outside libssl.
++ * Only the portable C backend is used.
++ */
++
++#include <openssl/crypto.h>
++#include <openssl/rand.h>
++#include "ssl_local.h"
++
++#define MLK_CONFIG_PARAMETER_SET 768
++#define MLK_CONFIG_NAMESPACE_PREFIX ossl_ssl_mlkem768
++#define MLK_CONFIG_EXTERNAL_API_QUALIFIER static
++#define MLK_CONFIG_INTERNAL_API_QUALIFIER static
++/* We supply all randomness ourselves via the deterministic API */
++#define MLK_CONFIG_NO_RANDOMIZED_API
++
++#include "mlkem-native/mlkem_native.c"
++
++int ssl_mlkem768_keypair(unsigned char ek[SSL_MLKEM768_EK_BYTES],
++                         unsigned char dk[SSL_MLKEM768_DK_BYTES])
++{
++    unsigned char coins[64];
++    int ret;
++
++    if (RAND_priv_bytes(coins, sizeof(coins)) <= 0)
++        return 0;
++    ret = ossl_ssl_mlkem768_keypair_derand(ek, dk, coins) == 0;
++    OPENSSL_cleanse(coins, sizeof(coins));
++    return ret;
++}
++
++int ssl_mlkem768_encap(unsigned char ct[SSL_MLKEM768_CT_BYTES],
++                       unsigned char ss[SSL_MLKEM768_SS_BYTES],
++                       const unsigned char ek[SSL_MLKEM768_EK_BYTES])
++{
++    unsigned char coins[32];
++    int ret;
++
++    if (RAND_priv_bytes(coins, sizeof(coins)) <= 0)
++        return 0;
++    /* Fails if |ek| does not pass the FIPS 203 modulus check */
++    ret = ossl_ssl_mlkem768_enc_derand(ct, ss, ek, coins) == 0;
++    OPENSSL_cleanse(coins, sizeof(coins));
++    return ret;
++}
++
++int ssl_mlkem768_decap(unsigned char ss[SSL_MLKEM768_SS_BYTES],
++                       const unsigned char ct[SSL_MLKEM768_CT_BYTES],
++                       const unsigned char dk[SSL_MLKEM768_DK_BYTES])
++{
++    return ossl_ssl_mlkem768_dec(ss, ct, dk) == 0;
++}
++
++/* Deterministic hooks used only by the known-answer test */
++int ssl_mlkem768_keypair_derand(unsigned char ek[SSL_MLKEM768_EK_BYTES],
++                                unsigned char dk[SSL_MLKEM768_DK_BYTES],
++                                const unsigned char coins[64])
++{
++    return ossl_ssl_mlkem768_keypair_derand(ek, dk, coins) == 0;
++}
++
++int ssl_mlkem768_encap_derand(unsigned char ct[SSL_MLKEM768_CT_BYTES],
++                              unsigned char ss[SSL_MLKEM768_SS_BYTES],
++                              const unsigned char ek[SSL_MLKEM768_EK_BYTES],
++                              const unsigned char coins[32])
++{
++    return ossl_ssl_mlkem768_enc_derand(ct, ss, ek, coins) == 0;
++}
+diff --git a/ssl/s3_lib.c b/ssl/s3_lib.c
+index ca5a9e9..83f8d5e 100644
+--- a/ssl/s3_lib.c
++++ b/ssl/s3_lib.c
+@@ -3329,6 +3329,8 @@ void ssl3_free(SSL *s)
+     EVP_PKEY_free(s->s3->tmp.pkey);
+     s->s3->tmp.pkey = NULL;
+ #endif
++    EVP_PKEY_free(s->s3->tmp_pkey2);
++    OPENSSL_clear_free(s->s3->pqc_key, s->s3->pqc_keylen);
+ 
+     OPENSSL_free(s->s3->tmp.ctype);
+     sk_X509_NAME_pop_free(s->s3->tmp.peer_ca_names, X509_NAME_free);
+@@ -3361,6 +3363,8 @@ int ssl3_clear(SSL *s)
+     EVP_PKEY_free(s->s3->tmp.pkey);
+     EVP_PKEY_free(s->s3->peer_tmp);
+ #endif                          /* !OPENSSL_NO_EC */
++    EVP_PKEY_free(s->s3->tmp_pkey2);
++    OPENSSL_clear_free(s->s3->pqc_key, s->s3->pqc_keylen);
+ 
+     ssl3_free_digest_list(s);
+ 
+@@ -3707,6 +3711,18 @@ long ssl3_ctrl(SSL *s, int cmd, long larg, void *parg)
+         return 0;
+ #endif
+ 
++    case SSL_CTRL_GET_NEGOTIATED_GROUP:
++#ifndef OPENSSL_NO_EC
++        /* Only TLSv1.3 records the group; 0 if none was negotiated */
++        if (SSL_IS_TLS13(s) && s->s3->peer_tmp != NULL) {
++            const TLS_GROUP_INFO *ginf = tls1_group_id_lookup(s->s3->group_id);
++
++            return ginf == NULL ? (long)(TLSEXT_nid_unknown | s->s3->group_id)
++                                : ginf->nid;
++        }
++#endif
++        return 0;
++
+     case SSL_CTRL_GET_TMP_KEY:
+ #if !defined(OPENSSL_NO_DH) || !defined(OPENSSL_NO_EC)
+         if (s->session == NULL || s->s3->tmp.pkey == NULL) {
+@@ -4779,6 +4795,36 @@ EVP_PKEY *ssl_generate_param_group(uint16_t id)
+ }
+ #endif
+ 
++/*
++ * Generate the handshake secret (TLSv1.3) or master secret (TLSv1.2 and
++ * below) from a key exchange's shared secret |pms|. The caller keeps
++ * ownership of |pms|.
++ */
++int ssl_gensecret(SSL *s, unsigned char *pms, size_t pmslen)
++{
++    int rv = 0;
++
++    /* SSLfatal() called as appropriate in the below functions */
++    if (SSL_IS_TLS13(s)) {
++        /*
++         * If we are resuming then we already generated the early secret
++         * when we created the ClientHello, so don't recreate it.
++         */
++        if (!s->hit)
++            rv = tls13_generate_secret(s, ssl_handshake_md(s), NULL, NULL,
++                                       0,
++                                       (unsigned char *)&s->early_secret);
++        else
++            rv = 1;
++
++        rv = rv && tls13_generate_handshake_secret(s, pms, pmslen);
++    } else {
++        rv = ssl_generate_master_secret(s, pms, pmslen, 0);
++    }
++
++    return rv;
++}
++
+ /* Derive secrets for ECDH/DH */
+ int ssl_derive(SSL *s, EVP_PKEY *privkey, EVP_PKEY *pubkey, int gensecret)
+ {
+@@ -4817,23 +4863,8 @@ int ssl_derive(SSL *s, EVP_PKEY *privkey, EVP_PKEY *pubkey, int gensecret)
+     }
+ 
+     if (gensecret) {
+-        /* SSLfatal() called as appropriate in the below functions */
+-        if (SSL_IS_TLS13(s)) {
+-            /*
+-             * If we are resuming then we already generated the early secret
+-             * when we created the ClientHello, so don't recreate it.
+-             */
+-            if (!s->hit)
+-                rv = tls13_generate_secret(s, ssl_handshake_md(s), NULL, NULL,
+-                                           0,
+-                                           (unsigned char *)&s->early_secret);
+-            else
+-                rv = 1;
+-
+-            rv = rv && tls13_generate_handshake_secret(s, pms, pmslen);
+-        } else {
+-            rv = ssl_generate_master_secret(s, pms, pmslen, 0);
+-        }
++        /* SSLfatal() called as appropriate in the below function */
++        rv = ssl_gensecret(s, pms, pmslen);
+     } else {
+         /* Save premaster secret */
+         s->s3->tmp.pms = pms;
+diff --git a/ssl/ssl_local.h b/ssl/ssl_local.h
+index aa139c0..e62a283 100644
+--- a/ssl/ssl_local.h
++++ b/ssl/ssl_local.h
+@@ -1517,6 +1517,8 @@ typedef struct tls_group_info_st {
+ # define TLS_CURVE_CUSTOM        0x2
+ # define TLS_CURVE_FIPS          0x80
+ # define TLS_CURVE_TLS1_3        0x100
++/* Hybrid ECDHE + ML-KEM group (TLS 1.3 only, handled in tls13_hybrid.c) */
++# define TLS_CURVE_HYBRID        0x200
+ 
+ typedef struct cert_pkey_st CERT_PKEY;
+ 
+@@ -1699,6 +1701,21 @@ typedef struct ssl3_state_st {
+     EVP_PKEY *peer_tmp;
+ # endif
+ 
++    /*
++     * TLS 1.3 hybrid ML-KEM key exchange. For a hybrid group, tmp.pkey and
++     * peer_tmp hold the classical ECDHE half and pqc_key the ML-KEM half: the
++     * client's own decapsulation key on the client, the client's
++     * encapsulation key on the server. It is freed once the key exchange
++     * is complete.
++     */
++    unsigned char *pqc_key;
++    size_t pqc_keylen;
++    /*
++     * Client only: a classical key_share sent alongside a hybrid one, so that
++     * servers without hybrid support need no HelloRetryRequest.
++     */
++    uint16_t group_id2;
++    EVP_PKEY *tmp_pkey2;
+ } SSL3_STATE;
+ 
+ /* DTLS structures */
+@@ -2329,6 +2346,7 @@ __owur int ssl_fill_hello_random(SSL *s, int server, unsigned char *field,
+ __owur int ssl_generate_master_secret(SSL *s, unsigned char *pms, size_t pmslen,
+                                       int free_pms);
+ __owur EVP_PKEY *ssl_generate_pkey(EVP_PKEY *pm);
++__owur int ssl_gensecret(SSL *s, unsigned char *pms, size_t pmslen);
+ __owur int ssl_derive(SSL *s, EVP_PKEY *privkey, EVP_PKEY *pubkey,
+                       int genmaster);
+ __owur EVP_PKEY *ssl_dh_to_pkey(DH *dh);
+@@ -2527,6 +2545,46 @@ __owur EVP_PKEY *ssl_generate_param_group(uint16_t id);
+ #  endif                        /* OPENSSL_NO_EC */
+ 
+ __owur int tls_curve_allowed(SSL *s, uint16_t curve, int op);
++__owur int tls1_group_id_is_hybrid(uint16_t group_id);
++
++/* TLS 1.3 hybrid ECDHE + ML-KEM groups: tls13_hybrid.c */
++__owur int ssl_hybrid_generate_key(SSL *s, uint16_t group_id, EVP_PKEY **ecdh,
++                                   unsigned char **dk);
++__owur int ssl_hybrid_encode_client_share(SSL *s, uint16_t group_id,
++                                          EVP_PKEY *ecdh,
++                                          const unsigned char *dk,
++                                          unsigned char **share,
++                                          size_t *sharelen);
++__owur int ssl_hybrid_set_peer_share(SSL *s, uint16_t group_id,
++                                     const unsigned char *share,
++                                     size_t sharelen);
++__owur int ssl_hybrid_server_encap(SSL *s, EVP_PKEY **skey,
++                                   unsigned char **share, size_t *sharelen,
++                                   unsigned char **secret, size_t *secretlen);
++__owur int ssl_hybrid_client_decap(SSL *s, const unsigned char *share,
++                                   size_t sharelen, EVP_PKEY **skey,
++                                   unsigned char **secret, size_t *secretlen);
++
++/* ML-KEM-768 primitives: mlkem768.c */
++# define SSL_MLKEM768_EK_BYTES   1184
++# define SSL_MLKEM768_DK_BYTES   2400
++# define SSL_MLKEM768_CT_BYTES   1088
++# define SSL_MLKEM768_SS_BYTES   32
++__owur int ssl_mlkem768_keypair(unsigned char ek[SSL_MLKEM768_EK_BYTES],
++                                unsigned char dk[SSL_MLKEM768_DK_BYTES]);
++__owur int ssl_mlkem768_encap(unsigned char ct[SSL_MLKEM768_CT_BYTES],
++                              unsigned char ss[SSL_MLKEM768_SS_BYTES],
++                              const unsigned char ek[SSL_MLKEM768_EK_BYTES]);
++__owur int ssl_mlkem768_decap(unsigned char ss[SSL_MLKEM768_SS_BYTES],
++                              const unsigned char ct[SSL_MLKEM768_CT_BYTES],
++                              const unsigned char dk[SSL_MLKEM768_DK_BYTES]);
++__owur int ssl_mlkem768_keypair_derand(unsigned char ek[SSL_MLKEM768_EK_BYTES],
++                                       unsigned char dk[SSL_MLKEM768_DK_BYTES],
++                                       const unsigned char coins[64]);
++__owur int ssl_mlkem768_encap_derand(unsigned char ct[SSL_MLKEM768_CT_BYTES],
++                                     unsigned char ss[SSL_MLKEM768_SS_BYTES],
++                                     const unsigned char ek[SSL_MLKEM768_EK_BYTES],
++                                     const unsigned char coins[32]);
+ void tls1_get_supported_groups(SSL *s, const uint16_t **pgroups,
+                                size_t *pgroupslen);
+ 
+diff --git a/ssl/statem/extensions_clnt.c b/ssl/statem/extensions_clnt.c
+index cfde733..eca99ca 100644
+--- a/ssl/statem/extensions_clnt.c
++++ b/ssl/statem/extensions_clnt.c
+@@ -582,13 +582,28 @@ EXT_RETURN tls_construct_ctos_psk_kex_modes(SSL *s, WPACKET *pkt,
+ }
+ 
+ #ifndef OPENSSL_NO_TLS1_3
+-static int add_key_share(SSL *s, WPACKET *pkt, unsigned int curve_id)
++/*
++ * Add a KeyShareEntry for |curve_id|. The key goes in s->s3->tmp.pkey, or in
++ * s->s3->tmp_pkey2 for the |second| (classical) share sent alongside a hybrid
++ * one.
++ */
++static int add_key_share(SSL *s, WPACKET *pkt, unsigned int curve_id,
++                         int second)
+ {
++    EVP_PKEY **pkey = second ? &s->s3->tmp_pkey2 : &s->s3->tmp.pkey;
+     unsigned char *encoded_point = NULL;
+     EVP_PKEY *key_share_key = NULL;
++    unsigned char *pqc_key = NULL;
++    int hybrid = tls1_group_id_is_hybrid(curve_id);
+     size_t encodedlen;
+ 
+-    if (s->s3->tmp.pkey != NULL) {
++    if (hybrid && second) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        return 0;
++    }
++
++    if (*pkey != NULL) {
+         if (!ossl_assert(s->hello_retry_request == SSL_HRR_PENDING)) {
+             SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
+                      ERR_R_INTERNAL_ERROR);
+@@ -597,7 +612,13 @@ static int add_key_share(SSL *s, WPACKET *pkt, unsigned int curve_id)
+         /*
+          * Could happen if we got an HRR that wasn't requesting a new key_share
+          */
+-        key_share_key = s->s3->tmp.pkey;
++        key_share_key = *pkey;
++        pqc_key = s->s3->pqc_key;
++    } else if (hybrid) {
++        if (!ssl_hybrid_generate_key(s, curve_id, &key_share_key, &pqc_key)) {
++            /* SSLfatal() already called */
++            return 0;
++        }
+     } else {
+         key_share_key = ssl_generate_pkey_group(s, curve_id);
+         if (key_share_key == NULL) {
+@@ -607,11 +628,21 @@ static int add_key_share(SSL *s, WPACKET *pkt, unsigned int curve_id)
+     }
+ 
+     /* Encode the public key. */
+-    encodedlen = EVP_PKEY_get1_tls_encodedpoint(key_share_key,
+-                                                &encoded_point);
+-    if (encodedlen == 0) {
+-        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE, ERR_R_EC_LIB);
+-        goto err;
++    if (hybrid) {
++        if (!ssl_hybrid_encode_client_share(s, curve_id, key_share_key,
++                                            pqc_key, &encoded_point,
++                                            &encodedlen)) {
++            /* SSLfatal() already called */
++            goto err;
++        }
++    } else {
++        encodedlen = EVP_PKEY_get1_tls_encodedpoint(key_share_key,
++                                                    &encoded_point);
++        if (encodedlen == 0) {
++            SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
++                     ERR_R_EC_LIB);
++            goto err;
++        }
+     }
+ 
+     /* Create KeyShareEntry */
+@@ -622,22 +653,41 @@ static int add_key_share(SSL *s, WPACKET *pkt, unsigned int curve_id)
+         goto err;
+     }
+ 
+-    /*
+-     * TODO(TLS1.3): When changing to send more than one key_share we're
+-     * going to need to be able to save more than one EVP_PKEY. For now
+-     * we reuse the existing tmp.pkey
+-     */
+-    s->s3->tmp.pkey = key_share_key;
+-    s->s3->group_id = curve_id;
++    if (second) {
++        s->s3->tmp_pkey2 = key_share_key;
++        s->s3->group_id2 = curve_id;
++    } else {
++        s->s3->tmp.pkey = key_share_key;
++        s->s3->group_id = curve_id;
++        if (hybrid) {
++            s->s3->pqc_key = pqc_key;
++            s->s3->pqc_keylen = SSL_MLKEM768_DK_BYTES;
++        }
++    }
+     OPENSSL_free(encoded_point);
+ 
+     return 1;
+  err:
+-    if (s->s3->tmp.pkey == NULL)
++    if (*pkey == NULL) {
+         EVP_PKEY_free(key_share_key);
++        OPENSSL_clear_free(pqc_key, SSL_MLKEM768_DK_BYTES);
++    }
+     OPENSSL_free(encoded_point);
+     return 0;
+ }
++
++/* Forget every key_share key we sent */
++static void free_key_shares(SSL *s)
++{
++    EVP_PKEY_free(s->s3->tmp.pkey);
++    s->s3->tmp.pkey = NULL;
++    EVP_PKEY_free(s->s3->tmp_pkey2);
++    s->s3->tmp_pkey2 = NULL;
++    s->s3->group_id2 = 0;
++    OPENSSL_clear_free(s->s3->pqc_key, s->s3->pqc_keylen);
++    s->s3->pqc_key = NULL;
++    s->s3->pqc_keylen = 0;
++}
+ #endif
+ 
+ EXT_RETURN tls_construct_ctos_key_share(SSL *s, WPACKET *pkt,
+@@ -647,7 +697,7 @@ EXT_RETURN tls_construct_ctos_key_share(SSL *s, WPACKET *pkt,
+ #ifndef OPENSSL_NO_TLS1_3
+     size_t i, num_groups = 0;
+     const uint16_t *pgroups = NULL;
+-    uint16_t curve_id = 0;
++    uint16_t curve_id = 0, curve_id2 = 0;
+ 
+     /* key_share extension */
+     if (!WPACKET_put_bytes_u16(pkt, TLSEXT_TYPE_key_share)
+@@ -663,19 +713,29 @@ EXT_RETURN tls_construct_ctos_key_share(SSL *s, WPACKET *pkt,
+     tls1_get_supported_groups(s, &pgroups, &num_groups);
+ 
+     /*
+-     * TODO(TLS1.3): Make the number of key_shares sent configurable. For
+-     * now, just send one
++     * Send a share for our most preferred group. If that is a hybrid group,
++     * also send one for our most preferred classical group so that servers
++     * without hybrid support need no HelloRetryRequest. After an HRR we
++     * resend exactly what was sent before unless the HRR asked for a new
++     * group, in which case only that group is sent.
+      */
+     if (s->s3->group_id != 0) {
+         curve_id = s->s3->group_id;
++        curve_id2 = s->s3->group_id2;
+     } else {
+         for (i = 0; i < num_groups; i++) {
+ 
+             if (!tls_curve_allowed(s, pgroups[i], SSL_SECOP_CURVE_SUPPORTED))
+                 continue;
+ 
+-            curve_id = pgroups[i];
+-            break;
++            if (curve_id == 0) {
++                curve_id = pgroups[i];
++                if (!tls1_group_id_is_hybrid(curve_id))
++                    break;
++            } else if (!tls1_group_id_is_hybrid(pgroups[i])) {
++                curve_id2 = pgroups[i];
++                break;
++            }
+         }
+     }
+ 
+@@ -685,7 +745,8 @@ EXT_RETURN tls_construct_ctos_key_share(SSL *s, WPACKET *pkt,
+         return EXT_RETURN_FAIL;
+     }
+ 
+-    if (!add_key_share(s, pkt, curve_id)) {
++    if (!add_key_share(s, pkt, curve_id, 0)
++            || (curve_id2 != 0 && !add_key_share(s, pkt, curve_id2, 1))) {
+         /* SSLfatal() already called */
+         return EXT_RETURN_FAIL;
+     }
+@@ -1852,7 +1913,8 @@ int tls_parse_stoc_key_share(SSL *s, PACKET *pkt, unsigned int context, X509 *x,
+          * It is an error if the HelloRetryRequest wants a key_share that we
+          * already sent in the first ClientHello
+          */
+-        if (group_id == s->s3->group_id) {
++        if (group_id == s->s3->group_id
++                || (s->s3->group_id2 != 0 && group_id == s->s3->group_id2)) {
+             SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER,
+                      SSL_F_TLS_PARSE_STOC_KEY_SHARE, SSL_R_BAD_KEY_SHARE);
+             return 0;
+@@ -1872,11 +1934,23 @@ int tls_parse_stoc_key_share(SSL *s, PACKET *pkt, unsigned int context, X509 *x,
+         }
+ 
+         s->s3->group_id = group_id;
+-        EVP_PKEY_free(s->s3->tmp.pkey);
+-        s->s3->tmp.pkey = NULL;
++        free_key_shares(s);
+         return 1;
+     }
+ 
++    if (s->s3->group_id2 != 0 && group_id == s->s3->group_id2) {
++        /* The server chose our second, classical, share */
++        EVP_PKEY_free(s->s3->tmp.pkey);
++        s->s3->tmp.pkey = s->s3->tmp_pkey2;
++        s->s3->tmp_pkey2 = NULL;
++        s->s3->group_id = s->s3->group_id2;
++        s->s3->group_id2 = 0;
++        OPENSSL_clear_free(s->s3->pqc_key, s->s3->pqc_keylen);
++        s->s3->pqc_key = NULL;
++        s->s3->pqc_keylen = 0;
++        ckey = s->s3->tmp.pkey;
++    }
++
+     if (group_id != s->s3->group_id) {
+         /*
+          * This isn't for the group that we sent in the original
+@@ -1894,6 +1968,33 @@ int tls_parse_stoc_key_share(SSL *s, PACKET *pkt, unsigned int context, X509 *x,
+         return 0;
+     }
+ 
++    /* Our other share, if any, is no longer needed */
++    EVP_PKEY_free(s->s3->tmp_pkey2);
++    s->s3->tmp_pkey2 = NULL;
++    s->s3->group_id2 = 0;
++
++    if (tls1_group_id_is_hybrid(group_id)) {
++        unsigned char *secret = NULL;
++        size_t secretlen = 0;
++        int ok;
++
++        if (!ssl_hybrid_client_decap(s, PACKET_data(&encoded_pt),
++                                     PACKET_remaining(&encoded_pt), &skey,
++                                     &secret, &secretlen)) {
++            /* SSLfatal() already called */
++            return 0;
++        }
++        /* SSLfatal() called as appropriate in ssl_gensecret() */
++        ok = ssl_gensecret(s, secret, secretlen);
++        OPENSSL_clear_free(secret, secretlen);
++        if (!ok) {
++            EVP_PKEY_free(skey);
++            return 0;
++        }
++        s->s3->peer_tmp = skey;
++        return 1;
++    }
++
+     skey = EVP_PKEY_new();
+     if (skey == NULL || EVP_PKEY_copy_parameters(skey, ckey) <= 0) {
+         SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
+diff --git a/ssl/statem/extensions_srvr.c b/ssl/statem/extensions_srvr.c
+index 4e3cbf8..f8599ec 100644
+--- a/ssl/statem/extensions_srvr.c
++++ b/ssl/statem/extensions_srvr.c
+@@ -705,6 +705,18 @@ int tls_parse_ctos_key_share(SSL *s, PACKET *pkt, unsigned int context, X509 *x,
+             continue;
+         }
+ 
++        if (tls1_group_id_is_hybrid(group_id)) {
++            if (!ssl_hybrid_set_peer_share(s, group_id,
++                                           PACKET_data(&encoded_pt),
++                                           PACKET_remaining(&encoded_pt))) {
++                /* SSLfatal() already called */
++                return 0;
++            }
++            s->s3->group_id = group_id;
++            found = 1;
++            continue;
++        }
++
+         if ((s->s3->peer_tmp = ssl_generate_param_group(group_id)) == NULL) {
+             SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_CTOS_KEY_SHARE,
+                    SSL_R_UNABLE_TO_FIND_ECDH_PARAMETERS);
+@@ -1724,6 +1736,34 @@ EXT_RETURN tls_construct_stoc_key_share(SSL *s, WPACKET *pkt,
+         return EXT_RETURN_FAIL;
+     }
+ 
++    if (tls1_group_id_is_hybrid(s->s3->group_id)) {
++        unsigned char *secret = NULL;
++        size_t secretlen = 0;
++        int ok;
++
++        if (!ssl_hybrid_server_encap(s, &skey, &encodedPoint, &encoded_pt_len,
++                                     &secret, &secretlen)) {
++            /* SSLfatal() already called */
++            return EXT_RETURN_FAIL;
++        }
++        if (!WPACKET_sub_memcpy_u16(pkt, encodedPoint, encoded_pt_len)
++                || !WPACKET_close(pkt)) {
++            SSLfatal(s, SSL_AD_INTERNAL_ERROR,
++                     SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE, ERR_R_INTERNAL_ERROR);
++            EVP_PKEY_free(skey);
++            OPENSSL_free(encodedPoint);
++            OPENSSL_clear_free(secret, secretlen);
++            return EXT_RETURN_FAIL;
++        }
++        OPENSSL_free(encodedPoint);
++
++        s->s3->tmp.pkey = skey;
++        /* SSLfatal() called as appropriate in ssl_gensecret() */
++        ok = ssl_gensecret(s, secret, secretlen);
++        OPENSSL_clear_free(secret, secretlen);
++        return ok ? EXT_RETURN_SENT : EXT_RETURN_FAIL;
++    }
++
+     skey = ssl_generate_pkey(ckey);
+     if (skey == NULL) {
+         SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE,
+diff --git a/ssl/t1_lib.c b/ssl/t1_lib.c
+index 6aff0d3..b0327f0 100644
+--- a/ssl/t1_lib.c
++++ b/ssl/t1_lib.c
+@@ -171,6 +171,24 @@ static const TLS_GROUP_INFO nid_list[] = {
+     {EVP_PKEY_X448, 224, TLS_CURVE_CUSTOM | TLS_CURVE_TLS1_3}, /* X448 (30) */
+ };
+ 
++/*
++ * Hybrid ECDHE + ML-KEM groups. Their ids are far outside nid_list so they
++ * are looked up separately. They are not FIPS approved here, so FIPS mode
++ * disables them.
++ */
++typedef struct {
++    uint16_t group_id;
++    const char *name;
++    TLS_GROUP_INFO info;
++} TLS_HYBRID_GROUP;
++
++static const TLS_HYBRID_GROUP hybrid_list[] = {
++    {TLSEXT_curve_SecP256r1MLKEM768, "SecP256r1MLKEM768",
++     {TLSEXT_nid_SecP256r1MLKEM768, 192, TLS_CURVE_HYBRID | TLS_CURVE_TLS1_3}},
++    {TLSEXT_curve_X25519MLKEM768, "X25519MLKEM768",
++     {TLSEXT_nid_X25519MLKEM768, 192, TLS_CURVE_HYBRID | TLS_CURVE_TLS1_3}},
++};
++
+ static const unsigned char ecformats_default[] = {
+     TLSEXT_ECPOINTFORMAT_uncompressed,
+     TLSEXT_ECPOINTFORMAT_ansiX962_compressed_prime,
+@@ -179,6 +197,8 @@ static const unsigned char ecformats_default[] = {
+ 
+ /* The default curves */
+ static const uint16_t eccurves_default[] = {
++    TLSEXT_curve_X25519MLKEM768,
++    TLSEXT_curve_SecP256r1MLKEM768,
+     29,                      /* X25519 (29) */
+     23,                      /* secp256r1 (23) */
+     30,                      /* X448 (30) */
+@@ -193,10 +213,23 @@ static const uint16_t suiteb_curves[] = {
+ 
+ const TLS_GROUP_INFO *tls1_group_id_lookup(uint16_t group_id)
+ {
++    size_t i;
++
+     /* ECC curves from RFC 4492 and RFC 7027 */
+-    if (group_id < 1 || group_id > OSSL_NELEM(nid_list))
+-        return NULL;
+-    return &nid_list[group_id - 1];
++    if (group_id >= 1 && group_id <= OSSL_NELEM(nid_list))
++        return &nid_list[group_id - 1];
++    for (i = 0; i < OSSL_NELEM(hybrid_list); i++) {
++        if (hybrid_list[i].group_id == group_id)
++            return &hybrid_list[i].info;
++    }
++    return NULL;
++}
++
++int tls1_group_id_is_hybrid(uint16_t group_id)
++{
++    const TLS_GROUP_INFO *ginf = tls1_group_id_lookup(group_id);
++
++    return ginf != NULL && (ginf->flags & TLS_CURVE_HYBRID) != 0;
+ }
+ 
+ static uint16_t tls1_nid2group_id(int nid)
+@@ -206,9 +239,24 @@ static uint16_t tls1_nid2group_id(int nid)
+         if (nid_list[i].nid == nid)
+             return (uint16_t)(i + 1);
+     }
++    for (i = 0; i < OSSL_NELEM(hybrid_list); i++) {
++        if (hybrid_list[i].info.nid == nid)
++            return hybrid_list[i].group_id;
++    }
+     return 0;
+ }
+ 
++static int tls1_hybrid_name2nid(const char *name)
++{
++    size_t i;
++
++    for (i = 0; i < OSSL_NELEM(hybrid_list); i++) {
++        if (strcasecmp(hybrid_list[i].name, name) == 0)
++            return hybrid_list[i].info.nid;
++    }
++    return NID_undef;
++}
++
+ /*
+  * Set *pgroups to the supported groups list and *pgroupslen to
+  * the number of groups supported.
+@@ -262,6 +310,9 @@ int tls_curve_allowed(SSL *s, uint16_t curve, int op)
+         return 0;
+     if (s->version >= TLS1_3_VERSION && !(cinfo->flags & TLS_CURVE_TLS1_3))
+         return 0;
++    if ((cinfo->flags & TLS_CURVE_HYBRID) != 0
++            && (SSL_IS_DTLS(s) || s->version < TLS1_3_VERSION))
++        return 0;
+     ctmp[0] = curve >> 8;
+     ctmp[1] = curve & 0xff;
+     return ssl_security(s, op, cinfo->secbits, cinfo->nid, (void *)ctmp);
+@@ -346,7 +397,7 @@ int tls1_set_groups(uint16_t **pext, size_t *pextlen,
+     size_t i;
+     /*
+      * Bitmap of groups included to detect duplicates: only works while group
+-     * ids < 32
++     * ids < 32, so the hybrid groups are checked against the list instead
+      */
+     unsigned long dup_list = 0;
+ 
+@@ -363,12 +414,23 @@ int tls1_set_groups(uint16_t **pext, size_t *pextlen,
+         uint16_t id;
+         /* TODO(TLS1.3): Convert for DH groups */
+         id = tls1_nid2group_id(groups[i]);
+-        idmask = 1L << id;
+-        if (!id || (dup_list & idmask)) {
++        if (!id) {
+             OPENSSL_free(glist);
+             return 0;
+         }
+-        dup_list |= idmask;
++        if (id >= 32) {
++            if (tls1_in_list(id, glist, i)) {
++                OPENSSL_free(glist);
++                return 0;
++            }
++        } else {
++            idmask = 1L << id;
++            if (dup_list & idmask) {
++                OPENSSL_free(glist);
++                return 0;
++            }
++            dup_list |= idmask;
++        }
+         glist[i] = id;
+     }
+     OPENSSL_free(*pext);
+@@ -377,7 +439,7 @@ int tls1_set_groups(uint16_t **pext, size_t *pextlen,
+     return 1;
+ }
+ 
+-# define MAX_CURVELIST   OSSL_NELEM(nid_list)
++# define MAX_CURVELIST   (OSSL_NELEM(nid_list) + OSSL_NELEM(hybrid_list))
+ 
+ typedef struct {
+     size_t nidcnt;
+@@ -398,7 +460,9 @@ static int nid_cb(const char *elem, int len, void *arg)
+         return 0;
+     memcpy(etmp, elem, len);
+     etmp[len] = 0;
+-    nid = EC_curve_nist2nid(etmp);
++    nid = tls1_hybrid_name2nid(etmp);
++    if (nid == NID_undef)
++        nid = EC_curve_nist2nid(etmp);
+     if (nid == NID_undef)
+         nid = OBJ_sn2nid(etmp);
+     if (nid == NID_undef)
+diff --git a/ssl/t1_trce.c b/ssl/t1_trce.c
+index e2c397b..364fdae 100644
+--- a/ssl/t1_trce.c
++++ b/ssl/t1_trce.c
+@@ -527,6 +527,8 @@ static const ssl_trace_tbl ssl_groups_tbl[] = {
+     {258, "ffdhe4096"},
+     {259, "ffdhe6144"},
+     {260, "ffdhe8192"},
++    {0x11EB, "SecP256r1MLKEM768"},
++    {0x11EC, "X25519MLKEM768"},
+     {0xFF01, "arbitrary_explicit_prime_curves"},
+     {0xFF02, "arbitrary_explicit_char2_curves"}
+ };
+diff --git a/ssl/tls13_hybrid.c b/ssl/tls13_hybrid.c
+new file mode 100644
+index 0000000..0d4a759
+--- /dev/null
++++ b/ssl/tls13_hybrid.c
+@@ -0,0 +1,412 @@
++/*
++ * Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
++ *
++ * Licensed under the OpenSSL license (the "License").  You may not use
++ * this file except in compliance with the License.  You can obtain a copy
++ * in the file LICENSE in the source distribution or at
++ * https://www.openssl.org/source/license.html
++ */
++
++/*
++ * TLS 1.3 hybrid key exchange groups combining ECDHE with ML-KEM-768, as
++ * specified in draft-ietf-tls-ecdhe-mlkem:
++ *
++ *   X25519MLKEM768     client share  ML-KEM ek || X25519 public key
++ *                      server share  ML-KEM ct || X25519 public key
++ *                      secret        ML-KEM ss || X25519 shared secret
++ *
++ *   SecP256r1MLKEM768  client share  P-256 point || ML-KEM ek
++ *                      server share  P-256 point || ML-KEM ct
++ *                      secret        P-256 shared secret || ML-KEM ss
++ *
++ * The ECDHE half is an ordinary EVP_PKEY held where libssl keeps any other
++ * key_share key (s->s3->tmp.pkey and s->s3->peer_tmp), so existing code that
++ * inspects those keys keeps working. The ML-KEM half lives in s->s3->pqc_key.
++ */
++
++#include <string.h>
++#include <openssl/evp.h>
++#include "ssl_local.h"
++
++#ifndef OPENSSL_NO_EC
++
++/* Length of a P-256 point in uncompressed form */
++# define P256_POINT_LEN          65
++# define X25519_KEY_LEN          32
++# define ECDH_SECRET_LEN         32
++
++/* The encapsulation key is embedded in the decapsulation key (FIPS 203) */
++# define MLKEM768_DK_EK_OFFSET   1152
++
++typedef struct {
++    uint16_t group_id;
++    uint16_t ecdh_group_id;
++    size_t ecdh_len;            /* Length of an encoded ECDHE public key */
++    int mlkem_first;            /* ML-KEM part precedes the ECDHE part */
++} HYBRID_PARAMS;
++
++static const HYBRID_PARAMS hybrid_params[] = {
++    {TLSEXT_curve_SecP256r1MLKEM768, TLSEXT_curve_P_256, P256_POINT_LEN, 0},
++    {TLSEXT_curve_X25519MLKEM768, 29 /* X25519 */, X25519_KEY_LEN, 1},
++};
++
++static const HYBRID_PARAMS *hybrid_params_lookup(uint16_t group_id)
++{
++    size_t i;
++
++    for (i = 0; i < OSSL_NELEM(hybrid_params); i++) {
++        if (hybrid_params[i].group_id == group_id)
++            return &hybrid_params[i];
++    }
++    return NULL;
++}
++
++/*
++ * Concatenate |mlkem| and |ecdh| in the order the group requires into a newly
++ * allocated buffer.
++ */
++static unsigned char *hybrid_concat(const HYBRID_PARAMS *hp,
++                                    const unsigned char *mlkem,
++                                    size_t mlkemlen,
++                                    const unsigned char *ecdh,
++                                    size_t ecdhlen)
++{
++    unsigned char *out = OPENSSL_malloc(mlkemlen + ecdhlen);
++
++    if (out == NULL)
++        return NULL;
++    if (hp->mlkem_first) {
++        memcpy(out, mlkem, mlkemlen);
++        memcpy(out + mlkemlen, ecdh, ecdhlen);
++    } else {
++        memcpy(out, ecdh, ecdhlen);
++        memcpy(out + ecdhlen, mlkem, mlkemlen);
++    }
++    return out;
++}
++
++/* Locate the ECDHE and ML-KEM parts of a peer's share */
++static void hybrid_split(const HYBRID_PARAMS *hp, const unsigned char *share,
++                         size_t sharelen, const unsigned char **ecdh,
++                         const unsigned char **mlkem)
++{
++    if (hp->mlkem_first) {
++        *mlkem = share;
++        *ecdh = share + sharelen - hp->ecdh_len;
++    } else {
++        *ecdh = share;
++        *mlkem = share + hp->ecdh_len;
++    }
++}
++
++/* TLS 1.3 only allows uncompressed points for the NIST curves */
++static int hybrid_ecdh_share_ok(const HYBRID_PARAMS *hp,
++                                const unsigned char *ecdh)
++{
++    return hp->ecdh_len != P256_POINT_LEN
++           || ecdh[0] == POINT_CONVERSION_UNCOMPRESSED;
++}
++
++static int hybrid_ecdh_derive(EVP_PKEY *privkey, EVP_PKEY *pubkey,
++                              unsigned char secret[ECDH_SECRET_LEN])
++{
++    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new(privkey, NULL);
++    size_t secretlen = ECDH_SECRET_LEN;
++    int ok;
++
++    ok = pctx != NULL
++         && EVP_PKEY_derive_init(pctx) > 0
++         && EVP_PKEY_derive_set_peer(pctx, pubkey) > 0
++         && EVP_PKEY_derive(pctx, secret, &secretlen) > 0
++         && secretlen == ECDH_SECRET_LEN;
++    EVP_PKEY_CTX_free(pctx);
++    return ok;
++}
++
++/* Client: generate both halves of a hybrid key_share key */
++int ssl_hybrid_generate_key(SSL *s, uint16_t group_id, EVP_PKEY **ecdh,
++                            unsigned char **dk)
++{
++    const HYBRID_PARAMS *hp = hybrid_params_lookup(group_id);
++    unsigned char ek[SSL_MLKEM768_EK_BYTES];
++    unsigned char *mlkem_dk = NULL;
++    EVP_PKEY *ecdh_key = NULL;
++
++    if (hp == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        return 0;
++    }
++
++    ecdh_key = ssl_generate_pkey_group(s, hp->ecdh_group_id);
++    if (ecdh_key == NULL) {
++        /* SSLfatal() already called */
++        return 0;
++    }
++
++    mlkem_dk = OPENSSL_malloc(SSL_MLKEM768_DK_BYTES);
++    if (mlkem_dk == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
++                 ERR_R_MALLOC_FAILURE);
++        goto err;
++    }
++    if (!ssl_mlkem768_keypair(ek, mlkem_dk)) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        goto err;
++    }
++
++    *ecdh = ecdh_key;
++    *dk = mlkem_dk;
++    return 1;
++ err:
++    EVP_PKEY_free(ecdh_key);
++    OPENSSL_clear_free(mlkem_dk, SSL_MLKEM768_DK_BYTES);
++    return 0;
++}
++
++/* Client: encode our key_share from the keys made by ssl_hybrid_generate_key */
++int ssl_hybrid_encode_client_share(SSL *s, uint16_t group_id, EVP_PKEY *ecdh,
++                                   const unsigned char *dk,
++                                   unsigned char **share, size_t *sharelen)
++{
++    const HYBRID_PARAMS *hp = hybrid_params_lookup(group_id);
++    unsigned char *ecdh_pub = NULL;
++    size_t ecdh_publen;
++
++    if (hp == NULL || dk == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        return 0;
++    }
++
++    ecdh_publen = EVP_PKEY_get1_tls_encodedpoint(ecdh, &ecdh_pub);
++    if (ecdh_publen != hp->ecdh_len) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE, ERR_R_EC_LIB);
++        OPENSSL_free(ecdh_pub);
++        return 0;
++    }
++
++    *share = hybrid_concat(hp, dk + MLKEM768_DK_EK_OFFSET,
++                           SSL_MLKEM768_EK_BYTES, ecdh_pub, ecdh_publen);
++    OPENSSL_free(ecdh_pub);
++    if (*share == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_ADD_KEY_SHARE,
++                 ERR_R_MALLOC_FAILURE);
++        return 0;
++    }
++    *sharelen = SSL_MLKEM768_EK_BYTES + hp->ecdh_len;
++    return 1;
++}
++
++/*
++ * Server: accept the client's key_share for hybrid group |group_id|. On
++ * success the ECDHE half is in s->s3->peer_tmp and the ML-KEM encapsulation
++ * key in s->s3->pqc_key.
++ */
++int ssl_hybrid_set_peer_share(SSL *s, uint16_t group_id,
++                              const unsigned char *share, size_t sharelen)
++{
++    const HYBRID_PARAMS *hp = hybrid_params_lookup(group_id);
++    const unsigned char *ecdh, *ek;
++    EVP_PKEY *peer = NULL;
++    unsigned char *ekcopy = NULL;
++
++    if (hp == NULL || s->s3->peer_tmp != NULL || s->s3->pqc_key != NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_CTOS_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        return 0;
++    }
++    if (sharelen != SSL_MLKEM768_EK_BYTES + hp->ecdh_len) {
++        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_F_TLS_PARSE_CTOS_KEY_SHARE,
++                 SSL_R_BAD_KEY_SHARE);
++        return 0;
++    }
++    hybrid_split(hp, share, sharelen, &ecdh, &ek);
++
++    if ((peer = ssl_generate_param_group(hp->ecdh_group_id)) == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_CTOS_KEY_SHARE,
++                 SSL_R_UNABLE_TO_FIND_ECDH_PARAMETERS);
++        return 0;
++    }
++    if (!hybrid_ecdh_share_ok(hp, ecdh)
++            || !EVP_PKEY_set1_tls_encodedpoint(peer, ecdh, hp->ecdh_len)) {
++        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_F_TLS_PARSE_CTOS_KEY_SHARE,
++                 SSL_R_BAD_ECPOINT);
++        EVP_PKEY_free(peer);
++        return 0;
++    }
++
++    ekcopy = OPENSSL_memdup(ek, SSL_MLKEM768_EK_BYTES);
++    if (ekcopy == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_CTOS_KEY_SHARE,
++                 ERR_R_MALLOC_FAILURE);
++        EVP_PKEY_free(peer);
++        return 0;
++    }
++
++    s->s3->peer_tmp = peer;
++    s->s3->pqc_key = ekcopy;
++    s->s3->pqc_keylen = SSL_MLKEM768_EK_BYTES;
++    return 1;
++}
++
++/*
++ * Server: respond to the client's hybrid key_share. Produces our ECDHE key
++ * |*skey|, the encoded server share and the combined shared secret.
++ */
++int ssl_hybrid_server_encap(SSL *s, EVP_PKEY **skey,
++                            unsigned char **share, size_t *sharelen,
++                            unsigned char **secret, size_t *secretlen)
++{
++    const HYBRID_PARAMS *hp = hybrid_params_lookup(s->s3->group_id);
++    unsigned char ct[SSL_MLKEM768_CT_BYTES];
++    unsigned char mlkem_ss[SSL_MLKEM768_SS_BYTES];
++    unsigned char ecdh_ss[ECDH_SECRET_LEN];
++    unsigned char *ecdh_pub = NULL, *out_share = NULL, *out_secret = NULL;
++    size_t ecdh_publen;
++    EVP_PKEY *key = NULL;
++
++    if (hp == NULL || s->s3->peer_tmp == NULL
++            || s->s3->pqc_keylen != SSL_MLKEM768_EK_BYTES) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        return 0;
++    }
++
++    /* Fails if the client's encapsulation key is malformed */
++    if (!ssl_mlkem768_encap(ct, mlkem_ss, s->s3->pqc_key)) {
++        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER,
++                 SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE, SSL_R_BAD_KEY_SHARE);
++        goto err;
++    }
++
++    key = ssl_generate_pkey(s->s3->peer_tmp);
++    if (key == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE,
++                 ERR_R_MALLOC_FAILURE);
++        goto err;
++    }
++    if (!hybrid_ecdh_derive(key, s->s3->peer_tmp, ecdh_ss)) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        goto err;
++    }
++    ecdh_publen = EVP_PKEY_get1_tls_encodedpoint(key, &ecdh_pub);
++    if (ecdh_publen != hp->ecdh_len) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE,
++                 ERR_R_EC_LIB);
++        goto err;
++    }
++
++    out_share = hybrid_concat(hp, ct, sizeof(ct), ecdh_pub, ecdh_publen);
++    out_secret = hybrid_concat(hp, mlkem_ss, sizeof(mlkem_ss),
++                               ecdh_ss, sizeof(ecdh_ss));
++    if (out_share == NULL || out_secret == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_CONSTRUCT_STOC_KEY_SHARE,
++                 ERR_R_MALLOC_FAILURE);
++        goto err;
++    }
++
++    OPENSSL_free(ecdh_pub);
++    OPENSSL_cleanse(mlkem_ss, sizeof(mlkem_ss));
++    OPENSSL_cleanse(ecdh_ss, sizeof(ecdh_ss));
++    /* The client's encapsulation key is not needed any more */
++    OPENSSL_free(s->s3->pqc_key);
++    s->s3->pqc_key = NULL;
++    s->s3->pqc_keylen = 0;
++
++    *skey = key;
++    *share = out_share;
++    *sharelen = sizeof(ct) + hp->ecdh_len;
++    *secret = out_secret;
++    *secretlen = sizeof(mlkem_ss) + sizeof(ecdh_ss);
++    return 1;
++ err:
++    EVP_PKEY_free(key);
++    OPENSSL_free(ecdh_pub);
++    OPENSSL_free(out_share);
++    OPENSSL_clear_free(out_secret, sizeof(mlkem_ss) + sizeof(ecdh_ss));
++    OPENSSL_cleanse(mlkem_ss, sizeof(mlkem_ss));
++    OPENSSL_cleanse(ecdh_ss, sizeof(ecdh_ss));
++    return 0;
++}
++
++/*
++ * Client: process the server's hybrid key_share. Produces the server's
++ * ECDHE public key |*skey| and the combined shared secret.
++ */
++int ssl_hybrid_client_decap(SSL *s, const unsigned char *share,
++                            size_t sharelen, EVP_PKEY **skey,
++                            unsigned char **secret, size_t *secretlen)
++{
++    const HYBRID_PARAMS *hp = hybrid_params_lookup(s->s3->group_id);
++    const unsigned char *ecdh, *ct;
++    unsigned char mlkem_ss[SSL_MLKEM768_SS_BYTES];
++    unsigned char ecdh_ss[ECDH_SECRET_LEN];
++    unsigned char *out_secret = NULL;
++    EVP_PKEY *ckey = s->s3->tmp.pkey, *peer = NULL;
++
++    if (hp == NULL || ckey == NULL
++            || s->s3->pqc_keylen != SSL_MLKEM768_DK_BYTES) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        return 0;
++    }
++    if (sharelen != SSL_MLKEM768_CT_BYTES + hp->ecdh_len) {
++        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
++                 SSL_R_BAD_KEY_SHARE);
++        return 0;
++    }
++    hybrid_split(hp, share, sharelen, &ecdh, &ct);
++
++    peer = EVP_PKEY_new();
++    if (peer == NULL || EVP_PKEY_copy_parameters(peer, ckey) <= 0) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
++                 ERR_R_MALLOC_FAILURE);
++        goto err;
++    }
++    if (!hybrid_ecdh_share_ok(hp, ecdh)
++            || !EVP_PKEY_set1_tls_encodedpoint(peer, ecdh, hp->ecdh_len)) {
++        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
++                 SSL_R_BAD_ECPOINT);
++        goto err;
++    }
++    if (!hybrid_ecdh_derive(ckey, peer, ecdh_ss)) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        goto err;
++    }
++    if (!ssl_mlkem768_decap(mlkem_ss, ct, s->s3->pqc_key)) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
++                 ERR_R_INTERNAL_ERROR);
++        goto err;
++    }
++
++    out_secret = hybrid_concat(hp, mlkem_ss, sizeof(mlkem_ss),
++                               ecdh_ss, sizeof(ecdh_ss));
++    OPENSSL_cleanse(mlkem_ss, sizeof(mlkem_ss));
++    OPENSSL_cleanse(ecdh_ss, sizeof(ecdh_ss));
++    if (out_secret == NULL) {
++        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_F_TLS_PARSE_STOC_KEY_SHARE,
++                 ERR_R_MALLOC_FAILURE);
++        goto err;
++    }
++
++    /* Our decapsulation key has done its job; don't keep it around */
++    OPENSSL_clear_free(s->s3->pqc_key, s->s3->pqc_keylen);
++    s->s3->pqc_key = NULL;
++    s->s3->pqc_keylen = 0;
++
++    *skey = peer;
++    *secret = out_secret;
++    *secretlen = sizeof(mlkem_ss) + sizeof(ecdh_ss);
++    return 1;
++ err:
++    OPENSSL_cleanse(mlkem_ss, sizeof(mlkem_ss));
++    OPENSSL_cleanse(ecdh_ss, sizeof(ecdh_ss));
++    EVP_PKEY_free(peer);
++    return 0;
++}
++
++#endif
+diff --git a/test/build.info b/test/build.info
+index 71e0271..cc9d49f 100644
+--- a/test/build.info
++++ b/test/build.info
+@@ -495,6 +495,11 @@ INCLUDE_MAIN___test_libtestutil_OLB = /INCLUDE=MAIN
+     INCLUDE[tls13encryptiontest]=.. ../include
+     DEPEND[tls13encryptiontest]=../libcrypto ../libssl.a libtestutil.a
+ 
++    PROGRAMS_NO_INST=pqchybridtest
++    SOURCE[pqchybridtest]=pqchybridtest.c ssltestlib.c
++    INCLUDE[pqchybridtest]=.. ../include
++    DEPEND[pqchybridtest]=../libcrypto ../libssl.a libtestutil.a
++
+     SOURCE[wpackettest]=wpackettest.c
+     INCLUDE[wpackettest]=../include
+     DEPEND[wpackettest]=../libcrypto ../libssl.a libtestutil.a
+diff --git a/test/clienthellotest.c b/test/clienthellotest.c
+index 8ae1e4d..f08c999 100644
+--- a/test/clienthellotest.c
++++ b/test/clienthellotest.c
+@@ -80,6 +80,13 @@ static int test_client_hello(int currtest)
+         goto end;
+     if (!TEST_true(SSL_CTX_set_max_proto_version(ctx, TLS_MAX_VERSION)))
+         goto end;
++    /*
++     * The padding tests depend on the ClientHello size. Use the classical
++     * groups so that the hybrid ML-KEM key share (over 1KB) is not sent.
++     */
++    if (!TEST_true(SSL_CTX_set1_groups_list(ctx,
++                                            "X25519:P-256:X448:P-521:P-384")))
++        goto end;
+ 
+     switch(currtest) {
+     case TEST_SET_SESSION_TICK_DATA_VER_NEG:
+diff --git a/test/pqchybridtest.c b/test/pqchybridtest.c
+new file mode 100644
+index 0000000..c2a2556
+--- /dev/null
++++ b/test/pqchybridtest.c
+@@ -0,0 +1,366 @@
++/*
++ * Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
++ *
++ * Licensed under the OpenSSL license (the "License").  You may not use
++ * this file except in compliance with the License.  You can obtain a copy
++ * in the file LICENSE in the source distribution or at
++ * https://www.openssl.org/source/license.html
++ */
++
++/*
++ * Tests for the TLS 1.3 hybrid ML-KEM groups X25519MLKEM768 and
++ * SecP256r1MLKEM768. Linked against the static libssl so that the ML-KEM
++ * primitives, which libssl does not export, can be checked directly.
++ */
++
++#include <string.h>
++#include <openssl/ssl.h>
++#include <openssl/evp.h>
++#include <openssl/obj_mac.h>
++#include "ssl/ssl_local.h"
++#include "ssltestlib.h"
++#include "testutil.h"
++
++static char *cert = NULL;
++static char *privkey = NULL;
++
++/*
++ * ML-KEM-768 known answer, generated independently with OpenSSL 3.5+:
++ *   seed (d || z) = 00 01 02 ... 3f, encapsulation randomness m = 40 41 ... 5f
++ * The encapsulation key and ciphertext are checked by their SHA-256 digests.
++ */
++static const unsigned char kat_ek_sha256[] = {
++    0x0b, 0x79, 0x34, 0xc8, 0x31, 0x25, 0xc7, 0x88, 0x99, 0x5e, 0x2b, 0xa6,
++    0xbd, 0x76, 0x1e, 0x33, 0x04, 0x6b, 0x3e, 0x40, 0x57, 0x1b, 0xe5, 0x3e,
++    0x02, 0x33, 0x09, 0xa2, 0x9f, 0x39, 0x8c, 0xc9
++};
++static const unsigned char kat_ct_sha256[] = {
++    0xdb, 0xf4, 0xe9, 0xaa, 0x48, 0xb0, 0x78, 0xad, 0x46, 0xec, 0x1c, 0x9c,
++    0x47, 0xbd, 0xa8, 0xc2, 0xd2, 0xfe, 0xc9, 0xd0, 0xe7, 0xa2, 0x1b, 0xd4,
++    0x8d, 0x22, 0x38, 0xa2, 0xab, 0xed, 0xb8, 0x56
++};
++static const unsigned char kat_ss[] = {
++    0x9c, 0xdd, 0xd0, 0x89, 0xff, 0xe7, 0x0e, 0x39, 0x96, 0xe7, 0x6f, 0x7c,
++    0x8d, 0x06, 0x74, 0x6d, 0xf3, 0x4d, 0x07, 0xe8, 0x65, 0x7b, 0xc0, 0xfc,
++    0xf2, 0xbb, 0x0e, 0x1c, 0x30, 0x84, 0xae, 0xa1
++};
++
++static int sha256_matches(const unsigned char *data, size_t len,
++                          const unsigned char *expected)
++{
++    unsigned char md[32];
++    unsigned int mdlen = 0;
++
++    return TEST_true(EVP_Digest(data, len, md, &mdlen, EVP_sha256(), NULL))
++           && TEST_mem_eq(md, mdlen, expected, 32);
++}
++
++static int test_mlkem768_kat(void)
++{
++    unsigned char coins[64], m[32];
++    unsigned char ek[SSL_MLKEM768_EK_BYTES], dk[SSL_MLKEM768_DK_BYTES];
++    unsigned char ct[SSL_MLKEM768_CT_BYTES];
++    unsigned char ss[SSL_MLKEM768_SS_BYTES], ss2[SSL_MLKEM768_SS_BYTES];
++    size_t i;
++
++    for (i = 0; i < sizeof(coins); i++)
++        coins[i] = (unsigned char)i;
++    for (i = 0; i < sizeof(m); i++)
++        m[i] = (unsigned char)(64 + i);
++
++    return TEST_true(ssl_mlkem768_keypair_derand(ek, dk, coins))
++           && sha256_matches(ek, sizeof(ek), kat_ek_sha256)
++           && TEST_true(ssl_mlkem768_encap_derand(ct, ss, ek, m))
++           && sha256_matches(ct, sizeof(ct), kat_ct_sha256)
++           && TEST_mem_eq(ss, sizeof(ss), kat_ss, sizeof(kat_ss))
++           && TEST_true(ssl_mlkem768_decap(ss2, ct, dk))
++           && TEST_mem_eq(ss2, sizeof(ss2), kat_ss, sizeof(kat_ss));
++}
++
++static int test_mlkem768_roundtrip(void)
++{
++    unsigned char ek[SSL_MLKEM768_EK_BYTES], dk[SSL_MLKEM768_DK_BYTES];
++    unsigned char ct[SSL_MLKEM768_CT_BYTES];
++    unsigned char ss[SSL_MLKEM768_SS_BYTES], ss2[SSL_MLKEM768_SS_BYTES];
++
++    if (!TEST_true(ssl_mlkem768_keypair(ek, dk))
++            || !TEST_true(ssl_mlkem768_encap(ct, ss, ek))
++            || !TEST_true(ssl_mlkem768_decap(ss2, ct, dk))
++            || !TEST_mem_eq(ss, sizeof(ss), ss2, sizeof(ss2)))
++        return 0;
++
++    /* A tampered ciphertext decapsulates (implicitly rejected) differently */
++    ct[0] ^= 1;
++    if (!TEST_true(ssl_mlkem768_decap(ss2, ct, dk))
++            || !TEST_mem_ne(ss, sizeof(ss), ss2, sizeof(ss2)))
++        return 0;
++
++    /* An encapsulation key failing the modulus check is refused */
++    ek[0] = 0xff;
++    ek[1] |= 0x0f;
++    return TEST_false(ssl_mlkem768_encap(ct, ss, ek));
++}
++
++static int test_groups_config(void)
++{
++    SSL_CTX *ctx = SSL_CTX_new(TLS_method());
++    int good[] = { TLSEXT_nid_X25519MLKEM768, NID_X25519,
++                   TLSEXT_nid_SecP256r1MLKEM768 };
++    int dup[] = { TLSEXT_nid_X25519MLKEM768, NID_X25519,
++                  TLSEXT_nid_X25519MLKEM768 };
++    int testresult = 0;
++
++    if (!TEST_ptr(ctx)
++            || !TEST_true(SSL_CTX_set1_groups(ctx, good, OSSL_NELEM(good)))
++            || !TEST_false(SSL_CTX_set1_groups(ctx, dup, OSSL_NELEM(dup)))
++            || !TEST_true(SSL_CTX_set1_groups_list(ctx,
++                                        "X25519MLKEM768:SecP256r1MLKEM768"))
++            || !TEST_true(SSL_CTX_set1_groups_list(ctx,
++                                        "x25519mlkem768:P-256"))
++            || !TEST_false(SSL_CTX_set1_groups_list(ctx,
++                                        "X25519MLKEM768:X25519MLKEM768")))
++        goto end;
++    testresult = 1;
++ end:
++    SSL_CTX_free(ctx);
++    return testresult;
++}
++
++/* Count the ClientHellos a client sends, to detect HelloRetryRequests */
++static void count_client_hellos(int write_p, int version, int content_type,
++                                const void *buf, size_t len, SSL *ssl,
++                                void *arg)
++{
++    if (write_p && content_type == SSL3_RT_HANDSHAKE && len > 0
++            && ((const unsigned char *)buf)[0] == SSL3_MT_CLIENT_HELLO)
++        (*(int *)arg)++;
++}
++
++/* Record the groups the client sent key_shares for */
++static uint16_t keyshare_groups[4];
++static size_t num_keyshare_groups;
++
++static int record_key_shares(SSL *s, int *al, void *arg)
++{
++    const unsigned char *ext;
++    size_t extlen;
++    PACKET pkt, shares, share;
++    unsigned int group;
++
++    num_keyshare_groups = 0;
++    if (!SSL_client_hello_get0_ext(s, TLSEXT_TYPE_key_share, &ext, &extlen)
++            || !PACKET_buf_init(&pkt, ext, extlen)
++            || !PACKET_as_length_prefixed_2(&pkt, &shares))
++        return SSL_CLIENT_HELLO_SUCCESS;
++    while (PACKET_remaining(&shares) > 0
++            && num_keyshare_groups < OSSL_NELEM(keyshare_groups)) {
++        if (!PACKET_get_net_2(&shares, &group)
++                || !PACKET_get_length_prefixed_2(&shares, &share))
++            break;
++        keyshare_groups[num_keyshare_groups++] = (uint16_t)group;
++    }
++    return SSL_CLIENT_HELLO_SUCCESS;
++}
++
++static const struct {
++    const char *client_groups;  /* NULL for the default */
++    const char *server_groups;
++    int max_version;
++    int expected_nid;           /* SSL_get_negotiated_group(), 0 for TLSv1.2 */
++    int expected_hellos;        /* 2 if a HelloRetryRequest is expected */
++} handshakes[] = {
++    /* Defaults on both sides: hybrid, first time */
++    {NULL, NULL, TLS1_3_VERSION, TLSEXT_nid_X25519MLKEM768, 1},
++    {"SecP256r1MLKEM768", NULL, TLS1_3_VERSION,
++     TLSEXT_nid_SecP256r1MLKEM768, 1},
++    {"X25519MLKEM768:X25519", "X25519MLKEM768", TLS1_3_VERSION,
++     TLSEXT_nid_X25519MLKEM768, 1},
++    /* Server without hybrid support picks the client's second share */
++    {NULL, "X25519", TLS1_3_VERSION, NID_X25519, 1},
++    {NULL, "P-256:X25519", TLS1_3_VERSION, NID_X25519, 1},
++    /* Server wants a group the client sent no share for */
++    {NULL, "SecP256r1MLKEM768", TLS1_3_VERSION,
++     TLSEXT_nid_SecP256r1MLKEM768, 2},
++    {NULL, "P-384", TLS1_3_VERSION, NID_secp384r1, 2},
++    {"X25519", "X25519MLKEM768:X25519", TLS1_3_VERSION, NID_X25519, 1},
++    {"X25519:X25519MLKEM768", "X25519MLKEM768", TLS1_3_VERSION,
++     TLSEXT_nid_X25519MLKEM768, 2},
++    /* Hybrid groups are never used below TLSv1.3 */
++    {NULL, NULL, TLS1_2_VERSION, 0, 1},
++};
++
++static int test_handshake(int idx)
++{
++    SSL_CTX *sctx = NULL, *cctx = NULL;
++    SSL *serverssl = NULL, *clientssl = NULL;
++    SSL_SESSION *sess = NULL;
++    int hellos = 0, testresult = 0, nid;
++
++    if (!TEST_true(create_ssl_ctx_pair(TLS_server_method(),
++                                       TLS_client_method(),
++                                       TLS1_VERSION, handshakes[idx].max_version,
++                                       &sctx, &cctx, cert, privkey)))
++        goto end;
++    if (handshakes[idx].client_groups != NULL
++            && !TEST_true(SSL_CTX_set1_groups_list(cctx,
++                                            handshakes[idx].client_groups)))
++        goto end;
++    if (handshakes[idx].server_groups != NULL
++            && !TEST_true(SSL_CTX_set1_groups_list(sctx,
++                                            handshakes[idx].server_groups)))
++        goto end;
++    SSL_CTX_set_msg_callback(cctx, count_client_hellos);
++    SSL_CTX_set_msg_callback_arg(cctx, &hellos);
++
++    if (!TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
++                                      NULL, NULL))
++            || !TEST_true(create_ssl_connection(serverssl, clientssl,
++                                                SSL_ERROR_NONE)))
++        goto end;
++
++    nid = handshakes[idx].expected_nid;
++    if (!TEST_int_eq(hellos, handshakes[idx].expected_hellos)
++            || !TEST_int_eq(SSL_get_negotiated_group(clientssl), nid)
++            || !TEST_int_eq(SSL_get_negotiated_group(serverssl), nid))
++        goto end;
++
++    if (handshakes[idx].max_version == TLS1_2_VERSION) {
++        int shared = SSL_get_shared_group(serverssl, 0);
++
++        if (!TEST_int_eq(SSL_version(clientssl), TLS1_2_VERSION)
++                || !TEST_int_ne(shared, TLSEXT_nid_X25519MLKEM768)
++                || !TEST_int_ne(shared, TLSEXT_nid_SecP256r1MLKEM768))
++            goto end;
++        testresult = 1;
++        goto end;
++    }
++
++    /* Resume: psk_dhe_ke does a fresh key exchange with the same group */
++    if (!TEST_ptr(sess = SSL_get1_session(clientssl)))
++        goto end;
++    shutdown_ssl_connection(serverssl, clientssl);
++    serverssl = clientssl = NULL;
++    hellos = 0;
++    if (!TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
++                                      NULL, NULL))
++            || !TEST_true(SSL_set_session(clientssl, sess))
++            || !TEST_true(create_ssl_connection(serverssl, clientssl,
++                                                SSL_ERROR_NONE))
++            || !TEST_true(SSL_session_reused(clientssl))
++            || !TEST_int_eq(SSL_get_negotiated_group(clientssl), nid)
++            || !TEST_int_eq(SSL_get_negotiated_group(serverssl), nid))
++        goto end;
++
++    testresult = 1;
++ end:
++    SSL_SESSION_free(sess);
++    SSL_free(serverssl);
++    SSL_free(clientssl);
++    SSL_CTX_free(sctx);
++    SSL_CTX_free(cctx);
++    return testresult;
++}
++
++/* By default a client sends a hybrid share plus a classical fallback share */
++static int test_default_key_shares(void)
++{
++    SSL_CTX *sctx = NULL, *cctx = NULL;
++    SSL *serverssl = NULL, *clientssl = NULL;
++    int testresult = 0;
++
++    if (!TEST_true(create_ssl_ctx_pair(TLS_server_method(),
++                                       TLS_client_method(),
++                                       TLS1_VERSION, 0,
++                                       &sctx, &cctx, cert, privkey)))
++        goto end;
++    SSL_CTX_set_client_hello_cb(sctx, record_key_shares, NULL);
++    if (!TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
++                                      NULL, NULL))
++            || !TEST_true(create_ssl_connection(serverssl, clientssl,
++                                                SSL_ERROR_NONE))
++            || !TEST_size_t_eq(num_keyshare_groups, 2)
++            || !TEST_uint_eq(keyshare_groups[0], TLSEXT_curve_X25519MLKEM768)
++            || !TEST_uint_eq(keyshare_groups[1], 29 /* X25519 */))
++        goto end;
++    testresult = 1;
++ end:
++    SSL_free(serverssl);
++    SSL_free(clientssl);
++    SSL_CTX_free(sctx);
++    SSL_CTX_free(cctx);
++    return testresult;
++}
++
++/* A stateless server (cookie HRR) must work with a hybrid share */
++static const char cookie_value[] = "pqc hybrid cookie";
++
++static int gen_cookie(SSL *s, unsigned char *cookie, size_t *cookie_len)
++{
++    memcpy(cookie, cookie_value, sizeof(cookie_value));
++    *cookie_len = sizeof(cookie_value);
++    return 1;
++}
++
++static int verify_cookie(SSL *s, const unsigned char *cookie,
++                         size_t cookie_len)
++{
++    return cookie_len == sizeof(cookie_value)
++           && memcmp(cookie, cookie_value, cookie_len) == 0;
++}
++
++static int test_stateless(void)
++{
++    SSL_CTX *sctx = NULL, *cctx = NULL;
++    SSL *serverssl = NULL, *clientssl = NULL;
++    int testresult = 0;
++
++    if (!TEST_true(create_ssl_ctx_pair(TLS_server_method(),
++                                       TLS_client_method(),
++                                       TLS1_VERSION, 0,
++                                       &sctx, &cctx, cert, privkey)))
++        goto end;
++    /* The arrival of CCS messages can confuse the test */
++    SSL_CTX_clear_options(cctx, SSL_OP_ENABLE_MIDDLEBOX_COMPAT);
++    SSL_CTX_set_stateless_cookie_generate_cb(sctx, gen_cookie);
++    SSL_CTX_set_stateless_cookie_verify_cb(sctx, verify_cookie);
++
++    if (!TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
++                                      NULL, NULL))
++               /* First ClientHello: the server answers with a cookie HRR */
++            || !TEST_false(create_ssl_connection(serverssl, clientssl,
++                                                 SSL_ERROR_WANT_READ))
++            || !TEST_int_eq(SSL_stateless(serverssl), 0)
++               /* Second ClientHello carries the cookie and the same shares */
++            || !TEST_false(create_ssl_connection(serverssl, clientssl,
++                                                 SSL_ERROR_WANT_READ))
++            || !TEST_int_eq(SSL_stateless(serverssl), 1)
++            || !TEST_true(create_ssl_connection(serverssl, clientssl,
++                                                SSL_ERROR_NONE))
++            || !TEST_int_eq(SSL_get_negotiated_group(clientssl),
++                            TLSEXT_nid_X25519MLKEM768)
++            || !TEST_int_eq(SSL_get_negotiated_group(serverssl),
++                            TLSEXT_nid_X25519MLKEM768))
++        goto end;
++    testresult = 1;
++ end:
++    SSL_free(serverssl);
++    SSL_free(clientssl);
++    SSL_CTX_free(sctx);
++    SSL_CTX_free(cctx);
++    return testresult;
++}
++
++int setup_tests(void)
++{
++    if (!TEST_ptr(cert = test_get_argument(0))
++            || !TEST_ptr(privkey = test_get_argument(1)))
++        return 0;
++
++    ADD_TEST(test_mlkem768_kat);
++    ADD_TEST(test_mlkem768_roundtrip);
++    ADD_TEST(test_groups_config);
++    ADD_ALL_TESTS(test_handshake, OSSL_NELEM(handshakes));
++    ADD_TEST(test_default_key_shares);
++    ADD_TEST(test_stateless);
++    return 1;
++}
+diff --git a/test/recipes/70-test_tls13cookie.t b/test/recipes/70-test_tls13cookie.t
+index c1afb86..e6bbc7f 100644
+--- a/test/recipes/70-test_tls13cookie.t
++++ b/test/recipes/70-test_tls13cookie.t
+@@ -46,6 +46,8 @@ my $testtype;
+ #Test 1: Inserting a cookie into an HRR should see it echoed in the ClientHello
+ $testtype = COOKIE_ONLY;
+ $proxy->filter(\&cookie_filter);
++#Send a single key_share as the filter expects (no hybrid group + fallback)
++$proxy->clientflags("-curves X25519:P-256");
+ $proxy->serverflags("-curves X25519");
+ $proxy->start() or plan skip_all => "Unable to start up Proxy for tests";
+ plan tests => 2;
+diff --git a/test/recipes/90-test_pqc_hybrid.t b/test/recipes/90-test_pqc_hybrid.t
+new file mode 100644
+index 0000000..5f75126
+--- /dev/null
++++ b/test/recipes/90-test_pqc_hybrid.t
+@@ -0,0 +1,21 @@
++#! /usr/bin/env perl
++# Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
++#
++# Licensed under the OpenSSL license (the "License").  You may not use
++# this file except in compliance with the License.  You can obtain a copy
++# in the file LICENSE in the source distribution or at
++# https://www.openssl.org/source/license.html
++
++use OpenSSL::Test qw/:DEFAULT srctop_file/;
++use OpenSSL::Test::Utils;
++
++setup("test_pqc_hybrid");
++
++plan skip_all => "TLSv1.3 or EC is disabled in this OpenSSL build"
++    if disabled("tls1_3") || disabled("ec");
++
++plan tests => 1;
++
++ok(run(test(["pqchybridtest", srctop_file("apps", "server.pem"),
++             srctop_file("apps", "server.pem")])),
++   "running pqchybridtest");
+diff --git a/util/private.num b/util/private.num
+index e9420e7..a52495a 100644
+--- a/util/private.num
++++ b/util/private.num
+@@ -406,6 +406,7 @@ SSL_get_secure_renegotiation_support    define
+ SSL_get_server_tmp_key                  define
+ SSL_get_shared_curve                    define
+ SSL_get_shared_group                    define
++SSL_get_negotiated_group                define
+ SSL_get_signature_nid                   define
+ SSL_get_time                            define
+ SSL_get_timeout                         define
